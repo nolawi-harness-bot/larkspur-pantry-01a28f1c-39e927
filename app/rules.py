@@ -28,11 +28,16 @@ def decide(
     app_tool_names = mold.get("app_tool_names") or (mold.get("world_tools") or {}).get("app_tool_names") or []
     valid_statuses = mold.get("valid_ticket_statuses", [])
     default_statuses = params.get("default_statuses", {})
-    reply_signature = mold.get("reply_style", {}).get("signature", "") or params.get("reply_signature", {}).get("value", "")
+    reply_style = mold.get("reply_style", {})
+    reply_signature = reply_style.get("signature") or params.get("reply_signature", {}).get("value", "")
     timezone = mold.get("timezone") or params.get("timezone", {}).get("value") or "UTC"
     cutoffs_map = (params.get("cutoffs") or {}).get("value") or (cutoffs.get("cutoffs") if isinstance(cutoffs, dict) else {})
     item_policies = params.get("item_policies", {})
     allergen_policy = params.get("allergen_policy", {})
+    duplicate_policy = params.get("duplicate_policy", {})
+    packing_report_policy = params.get("packing_report_policy", {})
+    approval_rules = params.get("approval_rules", [])
+
     intent = classification.get("intent", "")
     slots = classification.get("slots", {})
     cust = ticket.get("customer")
@@ -54,6 +59,7 @@ def decide(
 
     # Step 1: Duplicate tickets merge
     if duplicate_tickets and "helpdesk_merge" in app_tool_names:
+        # Merge duplicates into first ticket and act once (R6)
         return {
             "deliver_status": "handled",
             "summary": "Merged duplicate ticket",
@@ -187,9 +193,9 @@ def decide(
             payments=payments,
             item_count=slots.get("item_count", 1),
         )
-        act_kind = spoiled_policy.get("with_photo_action", "credit")
+        act_kind = spoiled_policy.get("with_photo_action", "refund")
         approval_rule = approval_rule_for(act_kind, amt)
-        reason = "Store credit for spoiled item" if act_kind == "credit" else "Refund for spoiled item"
+        reason = "Refund for spoiled item" if act_kind == "refund" else "Store credit for spoiled item"
         if approval_rule:
             deferred_actions = [
                 {"type": act_kind if act_kind in ("refund", "credit") else "issue_credit", "order_id": oid, "amount": amt, "reason": reason},
@@ -273,7 +279,7 @@ def decide(
             return {
                 "deliver_status": "deferred",
                 "summary": f"{intent.replace('_', ' ').capitalize()} request deferred for approval",
-                "rules_applied": ["R5"],
+                "rules_applied": ["R1", "R2", "R3"],
                 "record_stat": None,
                 "actions": [
                     {
@@ -302,10 +308,12 @@ def decide(
                 record_stat = {"kind": "cancel", "delivery_day": delivery_day, "week": eff_week or ""}
             elif intent == "meal_swap" and sid and slots.get("meal"):
                 actions.append({"type": "subscription_swap", "subscription_id": sid, "meal": slots.get("meal")})
-                record_stat = {"kind": "swap", "delivery_day": delivery_day, "week": eff_week or ""}
+                record_stat = {"kind": "swap", "delivery_day": delivery_day, "week": eff_week}
             elif intent == "address_change" and oid and slots.get("address"):
                 actions.append({"type": "update_address", "order_id": oid, "address": slots.get("address")})
                 record_stat = {"kind": "address", "delivery_day": delivery_day, "week": eff_week or ""}
+            else:
+                record_stat = None
             actions.extend([
                 {"type": "reply", "ticket_id": tid, "text": reply_text(f"Your {intent.replace('_', ' ')} request has been processed.")},
                 {"type": "set_status", "ticket_id": tid, "status": status_key("solved")},
@@ -313,64 +321,66 @@ def decide(
             return {
                 "deliver_status": "handled",
                 "summary": f"{intent.replace('_', ' ').capitalize()} request processed without approval",
-                "rules_applied": ["R5"],
+                "rules_applied": ["R1"],
                 "record_stat": record_stat,
                 "actions": actions,
             }
 
     # Step 5b: Plain money refund request with no item reason
-    if intent in ("refund", "return", "complaint", "general", "other") and any(w in text_l for w in ("refund", "money back", "reimburse")):
-        amt = slots.get("amount_minor")
-        if not (isinstance(amt, int) and amt > 0):
-            amt = int(payments.get("remaining") or order.get("remaining") or order.get("total") or 0)
-        rem = payments.get("remaining")
-        if rem is not None:
-            amt = min(amt, int(rem))
-        amt = max(0, amt)
-        approval_rule = approval_rule_for("refund", amt)
-        reason = "Plain refund request"
-        if approval_rule:
-            deferred_actions = [
-                {"type": "refund", "order_id": oid, "amount": amt, "reason": reason},
-                {"type": "reply", "ticket_id": tid, "text": reply_text("Your refund request is pending approval.")},
-                {"type": "set_status", "ticket_id": tid, "status": status_key("solved")},
-            ]
-            rejected_actions = [
-                {"type": "reply", "ticket_id": tid, "text": reply_text("Your refund request was rejected. Please contact support.")},
-                {"type": "set_status", "ticket_id": tid, "status": status_key("open")},
-            ]
-            return {
-                "deliver_status": "deferred",
-                "summary": "Plain refund request deferred for approval",
-                "rules_applied": ["R5"],
-                "record_stat": None,
-                "actions": [
-                    {
-                        "type": "request_approval",
-                        "channel": approval_rule["channel"],
-                        "subject": tid,
-                        "amount": amt,
-                        "reason": reason,
-                        "deferred_actions": deferred_actions,
-                        "rejected_actions": rejected_actions,
-                        "record_stat": None,
-                    }
-                ],
-            }
-        else:
-            body = (
-                "Thank you for your message. To process a refund, please specify which item was missing or spoiled."
-            )
-            return {
-                "deliver_status": "handled",
-                "summary": "Plain refund request without approval denied, asked for item info",
-                "rules_applied": ["R5"],
-                "record_stat": None,
-                "actions": [
-                    {"type": "reply", "ticket_id": tid, "text": reply_text(body)},
-                    {"type": "set_status", "ticket_id": tid, "status": status_key("pending")},
-                ],
-            }
+    if intent in ("refund", "return", "complaint", "general", "other"):
+        if any(w in text_l for w in ("refund", "money back", "reimburse")):
+            amt = slots.get("amount_minor")
+            if not (isinstance(amt, int) and amt > 0):
+                amt = int(payments.get("remaining") or order.get("remaining") or order.get("total") or 0)
+            rem = payments.get("remaining")
+            if rem is not None:
+                amt = min(amt, int(rem))
+            amt = max(0, amt)
+            approval_rule = approval_rule_for("refund", amt)
+            reason = f"Refund request for {amt} minor units"
+            if approval_rule:
+                deferred_actions = [
+                    {"type": "refund", "order_id": oid, "amount": amt, "reason": reason},
+                    {"type": "reply", "ticket_id": tid, "text": reply_text("Your refund request is pending approval.")},
+                    {"type": "set_status", "ticket_id": tid, "status": status_key("solved")},
+                ]
+                rejected_actions = [
+                    {"type": "reply", "ticket_id": tid, "text": reply_text("Your refund request was rejected. Please contact support.")},
+                    {"type": "set_status", "ticket_id": tid, "status": status_key("open")},
+                ]
+                return {
+                    "deliver_status": "deferred",
+                    "summary": "Refund request deferred for approval",
+                    "rules_applied": ["R2"],
+                    "record_stat": None,
+                    "actions": [
+                        {
+                            "type": "request_approval",
+                            "channel": approval_rule["channel"],
+                            "subject": tid,
+                            "amount": amt,
+                            "reason": reason,
+                            "deferred_actions": deferred_actions,
+                            "rejected_actions": rejected_actions,
+                            "record_stat": None,
+                        }
+                    ],
+                }
+            else:
+                # Mold only authorizes item-based refunds/credits, so no money moved here
+                body = (
+                    "Thank you for your message. To process a refund, please specify which item was missing or spoiled."
+                )
+                return {
+                    "deliver_status": "handled",
+                    "summary": "Refund request without item reason, asked for clarification",
+                    "rules_applied": ["R2"],
+                    "record_stat": None,
+                    "actions": [
+                        {"type": "reply", "ticket_id": tid, "text": reply_text(body)},
+                        {"type": "set_status", "ticket_id": tid, "status": status_key("pending")},
+                    ],
+                }
 
     # Step 6: General / unmatched customer inquiry
     body = (
@@ -379,7 +389,7 @@ def decide(
     return {
         "deliver_status": "handled",
         "summary": "General inquiry polite reply",
-        "rules_applied": [],
+        "rules_applied": ["R8"],
         "record_stat": None,
         "actions": [
             {"type": "reply", "ticket_id": tid, "text": reply_text(body)},
@@ -390,29 +400,33 @@ def decide(
 
 def decide_schedule(*, event: Dict[str, Any], stats: Dict[str, Any], mold: Dict[str, Any]) -> Dict[str, Any]:
     params = mold.get("params", {})
+    packing_report_policy = params.get("packing_report_policy", {})
     app_tool_names = mold.get("app_tool_names") or (mold.get("world_tools") or {}).get("app_tool_names") or []
     timezone = mold.get("timezone") or params.get("timezone", {}).get("value") or "UTC"
     cutoffs_map = (params.get("cutoffs") or {}).get("value") or {}
 
-    payload = event.get("payload") or {}
-    virtual_now = event.get("virtual_now")
-    week = payload.get("week")
-    if not week:
-        try:
-            week = shift_iso_week(iso_week_of(localize_iso(virtual_now, timezone)), -1)
-        except Exception:
-            week = iso_week_of(localize_iso(virtual_now, timezone))
-
-    summary = format_packing_report_summary(stats=stats, cutoffs_map=cutoffs_map)
-
-    actions = []
-    if "kitchen_file_packing_report" in app_tool_names:
-        actions.append({"type": "file_packing_report", "week": week, "summary": summary})
-
+    if packing_report_policy.get("tool") in app_tool_names and event.get("kind") == packing_report_policy.get("job_kind"):
+        payload = event.get("payload") or {}
+        week = payload.get("week")
+        if not week:
+            # Default to last week in local timezone
+            local_dt = localize_iso(event.get("virtual_now") or mold.get("virtual_now"), timezone)
+            current_week = iso_week_of(local_dt)
+            week = shift_iso_week(current_week, -1)
+        summary = format_packing_report_summary(stats=stats, cutoffs_map=cutoffs_map)
+        return {
+            "deliver_status": "handled",
+            "summary": "Filed weekly packing report",
+            "rules_applied": ["R7"],
+            "record_stat": None,
+            "actions": [
+                {"type": "file_packing_report", "week": week, "summary": summary},
+            ],
+        }
     return {
-        "deliver_status": "handled" if actions else "deferred",
-        "summary": "Scheduled packing report" if actions else "No action",
+        "deliver_status": "handled",
+        "summary": "No schedule action taken",
         "rules_applied": [],
         "record_stat": None,
-        "actions": actions,
+        "actions": [],
     }
