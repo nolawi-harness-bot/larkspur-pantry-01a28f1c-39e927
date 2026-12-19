@@ -306,13 +306,13 @@ def decide(
                 record_stat = {"kind": "pause", "delivery_day": delivery_day, "week": slots.get("until_week")}
             elif intent == "cancel" and sid:
                 actions.append({"type": "subscription_cancel", "subscription_id": sid})
-                record_stat = {"kind": "cancel", "delivery_day": delivery_day, "week": eff_week or ""}
+                record_stat = {"kind": "cancel", "delivery_day": delivery_day, "week": ""}
             elif intent == "meal_swap" and sid and slots.get("meal"):
                 actions.append({"type": "subscription_swap", "subscription_id": sid, "meal": slots.get("meal")})
                 record_stat = {"kind": "swap", "delivery_day": delivery_day, "week": eff_week}
             elif intent == "address_change" and oid and slots.get("address"):
                 actions.append({"type": "update_address", "order_id": oid, "address": slots.get("address")})
-                record_stat = {"kind": "address", "delivery_day": delivery_day, "week": eff_week or ""}
+                record_stat = {"kind": "address", "delivery_day": delivery_day, "week": ""}
             actions.extend([
                 {"type": "reply", "ticket_id": tid, "text": reply_text(f"Your {intent.replace('_', ' ')} request has been processed.")},
                 {"type": "set_status", "ticket_id": tid, "status": status_key("solved")},
@@ -386,7 +386,7 @@ def decide(
     )
     return {
         "deliver_status": "handled",
-        "summary": "General customer inquiry handled with polite reply",
+        "summary": "General inquiry handled with polite reply",
         "rules_applied": ["R8"],
         "record_stat": None,
         "actions": [
@@ -399,11 +399,15 @@ def decide(
 def decide_schedule(*, event: Dict[str, Any], stats: Dict[str, Any], mold: Dict[str, Any]) -> Dict[str, Any]:
     params = mold.get("params", {})
     app_tool_names = mold.get("app_tool_names") or (mold.get("world_tools") or {}).get("app_tool_names") or []
+    reply_style = mold.get("reply_style", {})
+    reply_signature = reply_style.get("signature") or params.get("reply_signature", {}).get("value", "")
+    timezone = mold.get("timezone") or params.get("timezone", {}).get("value") or "UTC"
     cutoffs_map = (params.get("cutoffs") or {}).get("value") or {}
     packing_report_policy = params.get("packing_report_policy", {})
-    timezone = mold.get("timezone") or params.get("timezone", {}).get("value") or "UTC"
+    job_kind = packing_report_policy.get("job_kind")
+    tool_name = packing_report_policy.get("tool")
 
-    if packing_report_policy.get("tool") in app_tool_names:
+    if job_kind and tool_name and tool_name in app_tool_names and event.get("kind") == job_kind:
         payload = event.get("payload") or {}
         week = payload.get("week")
         if not week:
