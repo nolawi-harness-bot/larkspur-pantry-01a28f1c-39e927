@@ -305,9 +305,6 @@ def decide(
                 record_stat = {"kind": "swap", "delivery_day": delivery_day, "week": eff_week or ""}
             elif intent == "address_change" and oid and slots.get("address"):
                 actions.append({"type": "update_address", "order_id": oid, "address": slots.get("address")})
-                record_stat = None
-            else:
-                record_stat = None
             actions.extend([
                 {"type": "reply", "ticket_id": tid, "text": reply_text(f"Your {intent.replace('_', ' ')} request has been processed.")},
                 {"type": "set_status", "ticket_id": tid, "status": status_key("solved")},
@@ -330,7 +327,7 @@ def decide(
             amt = min(amt, int(rem))
         amt = max(0, amt)
         approval_rule = approval_rule_for("refund", amt)
-        reason = f"Plain refund request for {amt} minor units"
+        reason = "Refund request approval"
         if approval_rule:
             deferred_actions = [
                 {"type": "refund", "order_id": oid, "amount": amt, "reason": reason},
@@ -343,7 +340,7 @@ def decide(
             ]
             return {
                 "deliver_status": "deferred",
-                "summary": "Plain refund request deferred for approval",
+                "summary": "Refund request deferred for approval",
                 "rules_applied": ["R5"],
                 "record_stat": None,
                 "actions": [
@@ -361,12 +358,10 @@ def decide(
             }
         else:
             # Mold only authorizes item-based refunds/credits, so no direct refund here
-            body = (
-                "Thank you for your message. To process a refund, please specify which item was missing or spoiled."
-            )
+            body = "Could you please specify which item was missing or spoiled so we can assist you?"
             return {
                 "deliver_status": "handled",
-                "summary": "Plain refund request without approval denied, asked for item info",
+                "summary": "Refund request without approval denied, asked for item details",
                 "rules_applied": ["R5"],
                 "record_stat": None,
                 "actions": [
@@ -399,10 +394,10 @@ def decide_schedule(*, event: Dict[str, Any], stats: Dict[str, Any], mold: Dict[
 
     if "kitchen_file_packing_report" in app_tool_names:
         payload = event.get("payload") or {}
+        virtual_now = event.get("virtual_now")
         week = payload.get("week")
         if not week:
-            local_dt = localize_iso(event.get("virtual_now"), timezone)
-            week = shift_iso_week(iso_week_of(local_dt), -1)
+            week = shift_iso_week(iso_week_of(localize_iso(virtual_now, timezone)), -1)
         summary = format_packing_report_summary(stats=stats, cutoffs_map=cutoffs_map)
         return {
             "deliver_status": "handled",
