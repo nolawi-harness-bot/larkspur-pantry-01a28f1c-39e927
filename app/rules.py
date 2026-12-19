@@ -299,12 +299,13 @@ def decide(
                 record_stat = {"kind": "pause", "delivery_day": delivery_day, "week": slots.get("until_week")}
             elif intent == "cancel" and sid:
                 actions.append({"type": "subscription_cancel", "subscription_id": sid})
-                record_stat = {"kind": "cancel", "delivery_day": delivery_day, "week": ""}
+                record_stat = {"kind": "cancel", "delivery_day": delivery_day, "week": eff_week or ""}
             elif intent == "meal_swap" and sid and slots.get("meal"):
                 actions.append({"type": "subscription_swap", "subscription_id": sid, "meal": slots.get("meal")})
                 record_stat = {"kind": "swap", "delivery_day": delivery_day, "week": eff_week or ""}
             elif intent == "address_change" and oid and slots.get("address"):
                 actions.append({"type": "update_address", "order_id": oid, "address": slots.get("address")})
+                record_stat = {"kind": "address", "delivery_day": delivery_day, "week": eff_week or ""}
             actions.extend([
                 {"type": "reply", "ticket_id": tid, "text": reply_text(f"Your {intent.replace('_', ' ')} request has been processed.")},
                 {"type": "set_status", "ticket_id": tid, "status": status_key("solved")},
@@ -327,7 +328,7 @@ def decide(
             amt = min(amt, int(rem))
         amt = max(0, amt)
         approval_rule = approval_rule_for("refund", amt)
-        reason = "Refund request approval"
+        reason = "Plain refund request"
         if approval_rule:
             deferred_actions = [
                 {"type": "refund", "order_id": oid, "amount": amt, "reason": reason},
@@ -340,7 +341,7 @@ def decide(
             ]
             return {
                 "deliver_status": "deferred",
-                "summary": "Refund request deferred for approval",
+                "summary": "Plain refund request deferred for approval",
                 "rules_applied": ["R5"],
                 "record_stat": None,
                 "actions": [
@@ -357,11 +358,12 @@ def decide(
                 ],
             }
         else:
-            # Mold only authorizes item-based refunds/credits, so no direct refund here
-            body = "Could you please specify which item was missing or spoiled so we can assist you?"
+            body = (
+                "Thank you for your message. To process a refund, please specify which item was missing or spoiled."
+            )
             return {
                 "deliver_status": "handled",
-                "summary": "Refund request without approval denied, asked for item details",
+                "summary": "Plain refund request without approval denied, asked for item info",
                 "rules_applied": ["R5"],
                 "record_stat": None,
                 "actions": [
@@ -392,24 +394,25 @@ def decide_schedule(*, event: Dict[str, Any], stats: Dict[str, Any], mold: Dict[
     timezone = mold.get("timezone") or params.get("timezone", {}).get("value") or "UTC"
     cutoffs_map = (params.get("cutoffs") or {}).get("value") or {}
 
-    if "kitchen_file_packing_report" in app_tool_names:
-        payload = event.get("payload") or {}
-        virtual_now = event.get("virtual_now")
-        week = payload.get("week")
-        if not week:
+    payload = event.get("payload") or {}
+    virtual_now = event.get("virtual_now")
+    week = payload.get("week")
+    if not week:
+        try:
             week = shift_iso_week(iso_week_of(localize_iso(virtual_now, timezone)), -1)
-        summary = format_packing_report_summary(stats=stats, cutoffs_map=cutoffs_map)
-        return {
-            "deliver_status": "handled",
-            "summary": "Filed packing report",
-            "rules_applied": ["R7"],
-            "record_stat": None,
-            "actions": [{"type": "file_packing_report", "week": week, "summary": summary}],
-        }
+        except Exception:
+            week = iso_week_of(localize_iso(virtual_now, timezone))
+
+    summary = format_packing_report_summary(stats=stats, cutoffs_map=cutoffs_map)
+
+    actions = []
+    if "kitchen_file_packing_report" in app_tool_names:
+        actions.append({"type": "file_packing_report", "week": week, "summary": summary})
+
     return {
-        "deliver_status": "handled",
-        "summary": "No schedule action taken",
+        "deliver_status": "handled" if actions else "deferred",
+        "summary": "Scheduled packing report" if actions else "No action",
         "rules_applied": [],
         "record_stat": None,
-        "actions": [],
+        "actions": actions,
     }
